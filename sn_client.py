@@ -34,6 +34,20 @@ def _raise(resp):
     return resp.json()
 
 
+def _query_first(resp) -> dict | None:
+    """
+    For query lookups where "no match" is a valid, non-fatal outcome.
+
+    Most ServiceNow instances return 200 + empty result for a query that
+    matches nothing, but some return 404 with a "No Record found" error.
+    Both mean the same thing here: there is no such record — return None.
+    """
+    if resp.status_code == 404:
+        return None
+    result = _raise(resp).get("result", [])
+    return result[0] if result else None
+
+
 # ── sys_user helpers ──────────────────────────────────────────────────────────
 
 def get_user_by_username(username: str) -> dict | None:
@@ -43,9 +57,7 @@ def get_user_by_username(username: str) -> dict | None:
         "sysparm_fields": "sys_id,user_name,email,first_name,last_name,enable_multifactor_authn",
         "sysparm_limit": 1,
     }
-    data = _raise(requests.get(url, params=params, headers=_headers(), auth=_auth()))
-    result = data.get("result", [])
-    return result[0] if result else None
+    return _query_first(requests.get(url, params=params, headers=_headers(), auth=_auth()))
 
 
 def get_user_by_email(email: str) -> dict | None:
@@ -55,9 +67,7 @@ def get_user_by_email(email: str) -> dict | None:
         "sysparm_fields": "sys_id,user_name,email,first_name,last_name,enable_multifactor_authn",
         "sysparm_limit": 1,
     }
-    data = _raise(requests.get(url, params=params, headers=_headers(), auth=_auth()))
-    result = data.get("result", [])
-    return result[0] if result else None
+    return _query_first(requests.get(url, params=params, headers=_headers(), auth=_auth()))
 
 
 def create_user(username: str, email: str, first_name: str, last_name: str, password: str) -> dict:
@@ -113,9 +123,7 @@ def get_totp_factor(user_sys_id: str) -> dict | None:
         "sysparm_fields": "sys_id,user,secret,confirmed",
         "sysparm_limit": 1,
     }
-    data = _raise(requests.get(url, params=params, headers=_headers(), auth=_auth()))
-    result = data.get("result", [])
-    return result[0] if result else None
+    return _query_first(requests.get(url, params=params, headers=_headers(), auth=_auth()))
 
 
 def create_totp_factor(user_sys_id: str, secret: str) -> dict:
