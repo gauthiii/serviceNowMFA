@@ -1,42 +1,41 @@
 """
-main.py  —  ServiceNow Native TOTP MFA  —  FastAPI local test server
+main.py — backend-owned TOTP MFA using ServiceNow users + custom MFA table
 
 Endpoints:
-  GET  /health                  —  ping ServiceNow + confirm admin creds work
-  POST /auth/register           —  create a new user in ServiceNow
-  POST /auth/login              —  verify username + password (step 1 of MFA login)
-  POST /mfa/setup               —  generate TOTP secret, write to SN, return QR code
-  POST /mfa/verify-setup        —  confirm setup by validating first TOTP code
-  POST /mfa/login               —  full MFA login: credentials + TOTP code
-  GET  /mfa/status/{username}   —  check MFA enrollment state for a user
-  POST /mfa/reset/{username}    —  admin: clear TOTP factor (force re-enroll)
-  GET  /mfa/current-code/{username}  —  DEV ONLY: get current valid TOTP code
+  GET  /health                  — ping ServiceNow + check env config
+  POST /auth/register           — create a new ServiceNow user
+  POST /auth/login              — verify credentials and report MFA state
+  POST /mfa/setup               — generate encrypted TOTP factor + QR
+  POST /mfa/verify-setup        — verify first TOTP code and confirm setup
+  POST /mfa/login               — credentials + TOTP -> app JWT
+  GET  /mfa/status/{username}   — inspect MFA enrollment state
+  POST /mfa/reset/{username}    — delete custom MFA factor for re-enrollment
+  GET  /mfa/current-code/{username}  — disabled by design
 """
-
-from fastapi import FastAPI, HTTPException, status
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, EmailStr
-from typing import Optional
 import os
+
 from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException, status
+from pydantic import BaseModel, EmailStr
 
 import sn_client as sn
 import totp_utils as totp
 
 load_dotenv()
 
-app = FastAPI(
-    title="ServiceNow Native TOTP MFA API",
-    description=(
-        "Local FastAPI test harness for ServiceNow's native TOTP MFA lifecycle.\n\n"
-        "Flow: register → login (step 1) → mfa/setup → mfa/verify-setup → mfa/login\n\n"
-        "All TOTP operations use the same RFC 6238 secret stored in ServiceNow's "
-        "sys_totp_factor table — identical to what ServiceNow validates on browser login."
-    ),
-    version="1.0.0",
-)
-
 SN_INSTANCE = os.getenv("SN_INSTANCE", "").rstrip("/")
+MFA_TABLE = os.getenv("MFA_TABLE", "u_fastapi_mfa_factor")
+JWT_EXPIRE_MINUTES = int(os.getenv("JWT_EXPIRE_MINUTES", "60"))
+
+app = FastAPI(
+    title="ServiceNow Backed MFA API",
+    description=(
+        "FastAPI backend-owned TOTP MFA for ServiceNow users.\n\n"
+        "ServiceNow validates username/password and stores encrypted MFA factors "
+        f"in `{MFA_TABLE}`. This API owns QR generation, TOTP verification, and app JWT issuance."
+    ),
+    version="2.0.0",
+)
 
 
 # ── Pydantic models ───────────────────────────────────────────────────────────
@@ -56,6 +55,7 @@ class LoginRequest(BaseModel):
 
 class MFASetupRequest(BaseModel):
     username: str
+    password: str
 
 
 class MFAVerifySetupRequest(BaseModel):
@@ -69,22 +69,101 @@ class MFALoginRequest(BaseModel):
     totp_code: str
 
 
+# ── helpers ───────────────────────────────────────────────────────────────────
+
+def _bool(value) -> bool:
+    return str(value).lower() == "true"
+
+
+def _issuer() -> str:
+    return SN_INSTANCE.replace("https://", "").replace("http://", "").split("/")[0] or "ServiceNow MFA"
+
+
+def _safe_factor_status(factor: dict | None) -> dict:
+    if not factor:
+        return {
+            "exists": False,
+            "confirmed": False,
+            "created_at": None,
+            "confirmed_at": None,
+            "last_verified_at": None,
+            "reset_at": None,
+            "factor_sys_id": None,
+        }
+    return {
+        "exists": True,
+        "confirmed": _bool(factor.get("u_confirmed", "false")),
+        "created_at": factor.get("u_created_at"),
+        "confirmed_at": factor.get("u_confirmed_at"),
+        "last_verified_at": factor.get("u_last_verified_at"),
+        "reset_at": factor.get("u_reset_at"),
+        "factor_sys_id": factor.get("sys_id"),
+    }
+
+
+def _get_user_or_404(username: str) -> dict:
+    user = sn.get_user_by_username(username)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return user
+
+
+def _verify_credentials_or_401(username: str, password: str) -> None:
+    if not sn.verify_user_credentials(username, password):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid credentials.",
+        )
+
+
+def _get_factor_or_404(user_sys_id: str) -> dict:
+    factor = sn.get_mfa_factor(user_sys_id)
+    if not factor:
+        raise HTTPException(status_code=404, detail="No MFA factor found. Call POST /mfa/setup first.")
+    return factor
+
+
+def _decrypt_factor_secret(factor: dict) -> str:
+    ciphertext = factor.get("u_secret_ciphertext", "")
+    if not ciphertext:
+        raise HTTPException(status_code=400, detail="MFA factor has no stored secret. Reset MFA and set it up again.")
+    try:
+        return totp.decrypt_secret(ciphertext)
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+def _status_for_user(user: dict) -> dict:
+    return _safe_factor_status(sn.get_mfa_factor(user["sys_id"]))
+
+
+def _create_app_token(user: dict) -> str:
+    payload = {
+        "sub": user["sys_id"],
+        "username": user.get("user_name"),
+        "email": user.get("email"),
+    }
+    return totp.create_jwt(payload, os.getenv("JWT_SECRET", ""), JWT_EXPIRE_MINUTES)
+
+
 # ── Health ────────────────────────────────────────────────────────────────────
 
 @app.get("/health", tags=["System"])
 def health_check():
-    """
-    Ping ServiceNow and confirm admin credentials are valid.
-    Run this first to confirm your .env is correct.
-    """
     info = sn.get_instance_info()
+    env = {
+        "sn_instance_configured": bool(SN_INSTANCE),
+        "mfa_table": MFA_TABLE,
+        "mfa_secret_key_configured": bool(os.getenv("MFA_SECRET_KEY")),
+        "jwt_secret_configured": bool(os.getenv("JWT_SECRET")),
+        "jwt_expire_minutes": JWT_EXPIRE_MINUTES,
+    }
     if info["status"] != "connected":
-        raise HTTPException(status_code=503, detail=info)
+        raise HTTPException(status_code=503, detail={"servicenow": info, "env": env})
     return {
         "status": "ok",
-        "servicenow_instance": SN_INSTANCE,
-        "admin_user": os.getenv("SN_ADMIN_USER"),
-        "message": "Admin credentials valid. ServiceNow reachable.",
+        "servicenow": info,
+        "env": env,
     }
 
 
@@ -92,16 +171,6 @@ def health_check():
 
 @app.post("/auth/register", tags=["Authentication"], status_code=201)
 def register_user(req: RegisterRequest):
-    """
-    Create a new user in ServiceNow's sys_user table.
-    MFA is disabled at this point — user must call /mfa/setup after registering.
-
-    Steps internally:
-    1. Check if username already exists
-    2. Check if email already exists
-    3. Create the user record (enable_multifactor_authn = false)
-    """
-    # Check username collision
     existing = sn.get_user_by_username(req.username)
     if existing:
         raise HTTPException(
@@ -109,7 +178,6 @@ def register_user(req: RegisterRequest):
             detail=f"Username '{req.username}' already exists in ServiceNow.",
         )
 
-    # Check email collision
     existing_email = sn.get_user_by_email(req.email)
     if existing_email:
         raise HTTPException(
@@ -134,55 +202,23 @@ def register_user(req: RegisterRequest):
             "sys_id": user["sys_id"],
             "username": user.get("user_name"),
             "email": user.get("email"),
-            "mfa_enabled": False,
         },
-        "next_step": "Call POST /mfa/setup with this username to generate TOTP QR code.",
+        "mfa": _safe_factor_status(None),
+        "next_step": "Call POST /mfa/setup with username and password.",
     }
 
 
-# ── Login (step 1 — credentials only, no MFA yet) ────────────────────────────
-
 @app.post("/auth/login", tags=["Authentication"])
 def login_step1(req: LoginRequest):
-    """
-    Step 1 of MFA login — verify username and password only.
-    Does NOT complete authentication if MFA is enabled.
-    Returns MFA status so the client knows whether to prompt for TOTP code.
+    user = _get_user_or_404(req.username)
+    _verify_credentials_or_401(req.username, req.password)
 
-    Use /mfa/login for the full combined credentials + TOTP flow.
-    """
-    user = sn.get_user_by_username(req.username)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    # Verify credentials by calling SN with the user's own creds
-    valid = sn.verify_user_credentials(req.username, req.password)
-    if not valid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials.",
-        )
-
-    mfa_enabled = str(user.get("enable_multifactor_authn", "false")).lower() == "true"
-
-    # Check if TOTP factor is set up and confirmed
-    totp_factor = sn.get_totp_factor(user["sys_id"])
-    totp_confirmed = False
-    if totp_factor:
-        totp_confirmed = str(totp_factor.get("confirmed", "false")).lower() == "true"
-
+    mfa = _status_for_user(user)
     return {
         "message": "Credentials valid.",
         "username": req.username,
-        "mfa_enabled": mfa_enabled,
-        "totp_enrolled": totp_confirmed,
-        "next_step": (
-            "Call POST /mfa/login with credentials + totp_code to complete authentication."
-            if mfa_enabled and totp_confirmed
-            else "MFA not set up. Call POST /mfa/setup to enroll TOTP."
-            if not totp_confirmed
-            else "Credentials accepted. No MFA configured."
-        ),
+        "mfa": mfa,
+        "next_step": "Call POST /mfa/login with totp_code." if mfa["confirmed"] else "Call POST /mfa/setup to enroll MFA.",
     }
 
 
@@ -190,202 +226,101 @@ def login_step1(req: LoginRequest):
 
 @app.post("/mfa/setup", tags=["MFA"])
 def mfa_setup(req: MFASetupRequest):
-    """
-    Generate a TOTP secret for the user, write it to ServiceNow's
-    sys_totp_factor table, enable MFA on the user record, and return
-    a base64-encoded QR code PNG for the user to scan with their authenticator app.
+    user = _get_user_or_404(req.username)
+    _verify_credentials_or_401(req.username, req.password)
 
-    Steps internally:
-    1. Look up user in ServiceNow
-    2. Clear any existing unconfirmed TOTP factor
-    3. Generate a new base32 secret
-    4. Write secret to sys_totp_factor (confirmed=false)
-    5. Enable MFA on the user (enable_multifactor_authn=true)
-    6. Build otpauth:// URI
-    7. Generate QR code as base64 PNG
-    8. Return secret + QR code to client
+    existing_factor = sn.get_mfa_factor(user["sys_id"])
+    if existing_factor and _bool(existing_factor.get("u_confirmed", "false")):
+        raise HTTPException(
+            status_code=409,
+            detail="MFA is already confirmed for this user. Call POST /mfa/reset/{username} before re-enrolling.",
+        )
 
-    After this, user scans the QR code and calls /mfa/verify-setup with the 6-digit code.
-    """
-    user = sn.get_user_by_username(req.username)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    user_sys_id = user["sys_id"]
-
-    # Clear any existing unconfirmed TOTP factor (allow re-setup)
-    existing_factor = sn.get_totp_factor(user_sys_id)
-    if existing_factor:
-        confirmed = str(existing_factor.get("confirmed", "false")).lower() == "true"
-        if confirmed:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    f"User '{req.username}' already has a confirmed TOTP factor. "
-                    "Call POST /mfa/reset/{username} first to re-enroll."
-                ),
-            )
-        # Delete unconfirmed factor so we can create a fresh one
-        sn.delete_totp_factor(existing_factor["sys_id"])
-
-    # Generate new TOTP secret
     secret = totp.generate_secret()
-
-    # Write to ServiceNow sys_totp_factor
     try:
-        factor_record = sn.create_totp_factor(user_sys_id, secret)
+        secret_ciphertext = totp.encrypt_secret(secret)
     except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=f"Failed to write TOTP factor to ServiceNow: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
 
-    # Enable MFA on the user record
     try:
-        sn.enable_mfa_on_user(user_sys_id)
+        if existing_factor:
+            factor = sn.replace_unconfirmed_mfa_factor(existing_factor["sys_id"], secret_ciphertext)
+        else:
+            factor = sn.create_mfa_factor(user["sys_id"], secret_ciphertext)
     except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=f"Failed to enable MFA on user: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to store MFA factor in ServiceNow: {e}")
 
-    # Build QR code
-    totp_uri = totp.build_totp_uri(secret, req.username, SN_INSTANCE)
+    totp_uri = totp.build_totp_uri(secret, req.username, _issuer())
     qr_base64 = totp.generate_qr_base64(totp_uri)
 
     return {
-        "message": "TOTP factor created in ServiceNow. Scan the QR code with your authenticator app.",
+        "message": "MFA setup created. Scan the QR code, then call POST /mfa/verify-setup.",
         "username": req.username,
-        "totp_factor_sys_id": factor_record["sys_id"],
+        "mfa": _safe_factor_status(factor),
         "secret": secret,
         "totp_uri": totp_uri,
         "qr_code_base64": qr_base64,
         "qr_code_data_uri": f"data:image/png;base64,{qr_base64}",
-        "next_step": "Scan QR code in Google/MS Authenticator, then call POST /mfa/verify-setup with the 6-digit code.",
-        "instructions": {
-            "google_authenticator": "Open app > tap + > Scan QR code",
-            "ms_authenticator": "Open app > + > Work or School account > Scan QR code",
-            "authy": "Open app > + > Scan QR code",
-        },
+        "next_step": "Enter the current authenticator code in POST /mfa/verify-setup.",
     }
 
-
-# ── MFA Verify Setup ──────────────────────────────────────────────────────────
 
 @app.post("/mfa/verify-setup", tags=["MFA"])
 def mfa_verify_setup(req: MFAVerifySetupRequest):
-    """
-    Confirm TOTP enrollment by verifying the first 6-digit code from the authenticator app.
-    On success, marks confirmed=true in ServiceNow's sys_totp_factor table.
-    This mirrors exactly what ServiceNow does when a user completes the browser enrollment flow.
+    user = _get_user_or_404(req.username)
+    factor = _get_factor_or_404(user["sys_id"])
 
-    Steps:
-    1. Look up user
-    2. Get TOTP factor record (must exist and be unconfirmed)
-    3. Validate the code against the stored secret
-    4. On success: mark confirmed=true in ServiceNow
-    """
-    user = sn.get_user_by_username(req.username)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
+    if _bool(factor.get("u_confirmed", "false")):
+        raise HTTPException(status_code=409, detail="MFA is already confirmed. Use POST /mfa/login.")
 
-    factor = sn.get_totp_factor(user["sys_id"])
-    if not factor:
-        raise HTTPException(
-            status_code=404,
-            detail="No TOTP factor found. Call POST /mfa/setup first.",
-        )
-
-    already_confirmed = str(factor.get("confirmed", "false")).lower() == "true"
-    if already_confirmed:
-        raise HTTPException(
-            status_code=409,
-            detail="TOTP factor is already confirmed. Use /mfa/login to authenticate.",
-        )
-
-    secret = factor.get("secret", "")
-    if not secret:
-        raise HTTPException(status_code=500, detail="TOTP secret is empty in ServiceNow — re-run /mfa/setup.")
-
-    # Verify the code
-    code_valid = totp.verify_totp_code(secret, req.totp_code)
-    if not code_valid:
+    secret = _decrypt_factor_secret(factor)
+    if not totp.verify_totp_code(secret, req.totp_code):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid TOTP code. Check your authenticator app time sync and try again.",
+            detail="Invalid TOTP code. Check authenticator time sync and try again.",
         )
 
-    # Mark confirmed in ServiceNow
     try:
-        sn.confirm_totp_factor(factor["sys_id"])
+        confirmed_factor = sn.confirm_mfa_factor(factor["sys_id"])
     except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=f"Failed to confirm TOTP factor in ServiceNow: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to confirm MFA factor in ServiceNow: {e}")
 
     return {
-        "message": "TOTP enrollment confirmed successfully.",
+        "message": "MFA enrollment confirmed.",
         "username": req.username,
-        "mfa_status": "enrolled_and_confirmed",
-        "next_step": "MFA is now fully active. Use POST /mfa/login for all future logins.",
+        "mfa": _safe_factor_status(confirmed_factor),
+        "next_step": "Call POST /mfa/login with username, password, and totp_code.",
     }
 
 
-# ── MFA Login (full: credentials + TOTP) ─────────────────────────────────────
-
 @app.post("/mfa/login", tags=["MFA"])
 def mfa_login(req: MFALoginRequest):
-    """
-    Full MFA-gated login: validates username + password AND the TOTP code.
-    Both must succeed for authentication to be granted.
+    user = _get_user_or_404(req.username)
+    _verify_credentials_or_401(req.username, req.password)
 
-    This is the endpoint your app calls on every login after MFA is enrolled.
+    factor = _get_factor_or_404(user["sys_id"])
+    if not _bool(factor.get("u_confirmed", "false")):
+        raise HTTPException(status_code=400, detail="MFA setup is not confirmed. Call POST /mfa/verify-setup first.")
 
-    Steps:
-    1. Look up user in ServiceNow
-    2. Verify password (credentials check against SN)
-    3. Verify MFA is enabled and TOTP factor is confirmed
-    4. Validate the 6-digit TOTP code against the stored secret
-    5. Return authenticated session info
-    """
-    user = sn.get_user_by_username(req.username)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    # Step 2: verify password
-    valid = sn.verify_user_credentials(req.username, req.password)
-    if not valid:
+    secret = _decrypt_factor_secret(factor)
+    if not totp.verify_totp_code(secret, req.totp_code):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid credentials.",
+            detail="Invalid TOTP code.",
         )
 
-    # Step 3: check MFA state
-    mfa_enabled = str(user.get("enable_multifactor_authn", "false")).lower() == "true"
-    if not mfa_enabled:
-        raise HTTPException(
-            status_code=400,
-            detail="MFA is not enabled for this user. Call /mfa/setup first.",
-        )
-
-    factor = sn.get_totp_factor(user["sys_id"])
-    if not factor:
-        raise HTTPException(
-            status_code=400,
-            detail="No TOTP factor found. Call /mfa/setup to enroll.",
-        )
-
-    confirmed = str(factor.get("confirmed", "false")).lower() == "true"
-    if not confirmed:
-        raise HTTPException(
-            status_code=400,
-            detail="TOTP factor not yet confirmed. Complete /mfa/verify-setup first.",
-        )
-
-    # Step 4: validate TOTP code
-    secret = factor.get("secret", "")
-    code_valid = totp.verify_totp_code(secret, req.totp_code)
-    if not code_valid:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid TOTP code. Codes are valid for 30 seconds — check your authenticator app.",
-        )
+    try:
+        updated_factor = sn.mark_mfa_factor_verified(factor["sys_id"])
+        token = _create_app_token(user)
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
     return {
         "message": "Authentication successful.",
         "authenticated": True,
+        "token_type": "bearer",
+        "access_token": token,
+        "expires_in_minutes": JWT_EXPIRE_MINUTES,
         "user": {
             "sys_id": user["sys_id"],
             "username": user.get("user_name"),
@@ -393,93 +328,51 @@ def mfa_login(req: MFALoginRequest):
             "first_name": user.get("first_name"),
             "last_name": user.get("last_name"),
         },
-        "mfa": {
-            "method": "TOTP",
-            "provider": "ServiceNow Native",
-            "factor_confirmed": True,
-        },
-        "note": "In production: issue a JWT or session token here.",
+        "mfa": _safe_factor_status(updated_factor),
     }
 
-
-# ── MFA Status ────────────────────────────────────────────────────────────────
 
 @app.get("/mfa/status/{username}", tags=["MFA"])
 def mfa_status(username: str):
-    """
-    Check the MFA enrollment state for a user.
-    Returns: mfa_enabled, totp_factor_exists, totp_confirmed.
-    """
-    user = sn.get_user_by_username(username)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    factor = sn.get_totp_factor(user["sys_id"])
-    mfa_enabled = str(user.get("enable_multifactor_authn", "false")).lower() == "true"
-
+    user = _get_user_or_404(username)
     return {
         "username": username,
         "sys_id": user["sys_id"],
-        "mfa_enabled_on_user": mfa_enabled,
-        "totp_factor_exists": factor is not None,
-        "totp_confirmed": (
-            str(factor.get("confirmed", "false")).lower() == "true"
-            if factor else False
-        ),
-        "totp_factor_sys_id": factor["sys_id"] if factor else None,
+        "mfa": _status_for_user(user),
     }
 
 
-# ── MFA Reset (admin) ─────────────────────────────────────────────────────────
-
 @app.post("/mfa/reset/{username}", tags=["MFA"])
 def mfa_reset(username: str):
-    """
-    Admin endpoint: clears TOTP factor for a user and disables MFA.
-    Use when a user loses their device or needs to re-enroll.
-    After this, call /mfa/setup to re-enroll.
-    """
-    user = sn.get_user_by_username(username)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
+    user = _get_user_or_404(username)
+    factor = sn.get_mfa_factor(user["sys_id"])
+    if not factor:
+        return {
+            "message": f"No MFA factor exists for user '{username}'.",
+            "username": username,
+            "mfa": _safe_factor_status(None),
+        }
 
-    factor = sn.get_totp_factor(user["sys_id"])
-    if factor:
-        sn.delete_totp_factor(factor["sys_id"])
-
-    sn.disable_mfa_on_user(user["sys_id"])
+    try:
+        sn.delete_mfa_factor(factor["sys_id"])
+    except RuntimeError as e:
+        raise HTTPException(status_code=500, detail=f"Failed to reset MFA factor in ServiceNow: {e}")
 
     return {
-        "message": f"MFA reset for user '{username}'. TOTP factor deleted, MFA disabled.",
+        "message": f"MFA reset for user '{username}'. The custom MFA factor was deleted.",
+        "username": username,
+        "mfa": _safe_factor_status(None),
         "next_step": "Call POST /mfa/setup to re-enroll.",
     }
 
 
-# ── Dev helper: current TOTP code ─────────────────────────────────────────────
-
 @app.get("/mfa/current-code/{username}", tags=["Dev Only"])
 def current_totp_code(username: str):
-    """
-    DEV / TESTING ONLY — returns the current valid TOTP code for a user.
-    This reads the secret from ServiceNow and computes the current 30s window code.
-    NEVER expose this in production.
-    """
-    user = sn.get_user_by_username(username)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    factor = sn.get_totp_factor(user["sys_id"])
-    if not factor:
-        raise HTTPException(status_code=404, detail="No TOTP factor found.")
-
-    secret = factor.get("secret", "")
-    if not secret:
-        raise HTTPException(status_code=500, detail="Secret is empty.")
-
-    current_code = totp.get_current_code(secret)
-    return {
-        "warning": "DEV ONLY — never expose this endpoint in production.",
-        "username": username,
-        "current_totp_code": current_code,
-        "valid_for_seconds": "~30 (RFC 6238 30-second window)",
-    }
+    _get_user_or_404(username)
+    raise HTTPException(
+        status_code=410,
+        detail={
+            "message": "Current TOTP codes are intentionally not exposed.",
+            "next_step": "Use the authenticator app that scanned /mfa/setup's QR code.",
+        },
+    )
